@@ -392,6 +392,7 @@ const paintDay = (): void => {
     view.hidden(dayPartsRow, true);
     return;
   }
+  view.hidden(dayWhenRow, false);
   view.text(dayTag, copy.dayToday);
   view.text(dayUnit, copy.dayUnit);
   const payload = dayPayload;
