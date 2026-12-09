@@ -1003,6 +1003,10 @@ const authOrigin = `http://127.0.0.1:${authSse.address().port}`;
 const fakeDataDir = path.join(os.tmpdir(), `live-tps-auth-${process.pid}`);
 fs.mkdirSync(fakeDataDir, { recursive: true });
 fs.writeFileSync(path.join(fakeDataDir, 'settings.json'), JSON.stringify({ desktopLocalClientToken: 'oc_client_smoke' }));
+// The mock is a child of this test process, not the real desktop server. An
+// instance record marks it as an owned host for the password fallback's guard.
+fs.mkdirSync(path.join(fakeDataDir, 'run'), { recursive: true });
+fs.writeFileSync(path.join(fakeDataDir, 'run', `openchamber-${authSse.address().port}.json`), '{}');
 const svc3 = spawn(process.execPath, ['service/main.js'], {
   env: {
     ...process.env,
@@ -1034,6 +1038,94 @@ svc3.kill();
 await once(svc3, 'exit');
 fs.rmSync(fakeDataDir, { recursive: true, force: true });
 authSse.close();
+
+// --- OpenChamber 2.9 desktop password lives in desktopUiPassword -------------
+// The desktop-local bearer can be expired while the UI itself still works. The
+// service must then log in on loopback with the desktop setting, without an
+// instance file (the current desktop no longer writes one).
+const fallbackSeen = [];
+const fallbackEventAuth = [];
+const fallbackSse = http.createServer((req, res) => {
+  if (req.url === '/api/global/event') {
+    fallbackEventAuth.push(req.headers.authorization ?? null);
+  }
+  if (req.url === '/auth/session') {
+    let raw = '';
+    req.on('data', (chunk) => { raw += chunk; });
+    req.on('end', () => {
+      const password = JSON.parse(raw).password;
+      fallbackSeen.push({ password, authorization: req.headers.authorization ?? null });
+      if (password !== 'test-desktop-password') {
+        res.writeHead(401).end();
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        'Set-Cookie': 'oc_ui_session=test-fallback; Path=/; HttpOnly',
+      });
+      res.end('{}');
+    });
+    return;
+  }
+  if (req.url === '/api/global/event') {
+    if (req.headers.cookie !== 'oc_ui_session=test-fallback') {
+      res.writeHead(401, { 'Content-Type': 'application/json' }).end('{"error":"UI authentication required"}');
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.flushHeaders();
+    req.on('close', () => undefined);
+    return;
+  }
+  res.writeHead(404).end();
+});
+await new Promise((r) => fallbackSse.listen(0, '127.0.0.1', r));
+const fallbackDataDir = path.join(os.tmpdir(), `live-tps-desktop-password-${process.pid}`);
+fs.mkdirSync(fallbackDataDir, { recursive: true });
+fs.writeFileSync(path.join(fallbackDataDir, 'settings.json'), JSON.stringify({
+  desktopLocalPort: fallbackSse.address().port,
+  desktopLocalClientToken: 'expired-desktop-token',
+  desktopUiPassword: 'test-desktop-password',
+}));
+const svc6 = spawn(process.execPath, ['service/main.js'], {
+  env: {
+    ...process.env,
+    OPENCHAMBER_SERVICE_PORT: String(svcPort + 1),
+    OPENCHAMBER_SERVICE_TOKEN: SERVICE_TOKEN,
+    OPENCHAMBER_LIVE_TPS_STATE: STATE_FILE,
+    OPENCHAMBER_DATA_DIR: fallbackDataDir,
+    OPENCHAMBER_LIVE_TPS_UI_PASSWORD: '',
+  },
+  stdio: ['ignore', 'pipe', 'pipe'],
+});
+svc6.stderr.on('data', (d) => process.stderr.write(`[service6] ${d}`));
+const svc6Fetch = (p, init) => fetch(`http://127.0.0.1:${svcPort + 1}${p}`, {
+  ...init,
+  headers: { Authorization: `Bearer ${SERVICE_TOKEN}`, ...(init?.headers ?? {}) },
+});
+let ready6 = false;
+for (let i = 0; i < 50 && !ready6; i += 1) {
+  try { ready6 = (await svc6Fetch('/health')).ok; } catch { /* not yet */ }
+  if (!ready6) await sleep(100);
+}
+check('desktop password fallback: service starts', ready6);
+await svc6Fetch('/watch', { method: 'POST', body: JSON.stringify({ sessionId: SESSION }) });
+let fallbackRate = null;
+for (let i = 0; i < 60 && (!fallbackRate || fallbackRate.connection !== 'live'); i += 1) {
+  await sleep(100);
+  fallbackRate = await (await svc6Fetch('/rate')).json();
+}
+check(
+  'desktop password fallback: expired token recovers through desktopUiPassword',
+  fallbackRate?.connection === 'live'
+    && fallbackEventAuth.includes('Bearer expired-desktop-token')
+    && fallbackSeen.some((entry) => entry.password === 'test-desktop-password'),
+  JSON.stringify({ rate: fallbackRate && { connection: fallbackRate.connection, error: fallbackRate.error }, loginAttempts: fallbackSeen.length, seen: fallbackSeen, eventAuth: fallbackEventAuth }),
+);
+svc6.kill();
+await once(svc6, 'exit');
+fs.rmSync(fallbackDataDir, { recursive: true, force: true });
+fallbackSse.close();
 
 // An explicit override wins over the file, and a missing file is not an error.
 const svc4 = spawn(process.execPath, ['service/main.js'], {

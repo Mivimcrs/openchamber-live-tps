@@ -50,12 +50,24 @@ export const passwordAuthHeaders = async (
 
   // The instance file is written by the server for its own port, so it is
   // evidence the port is ours even when the scan could not name a PID.
+  // The instance file is written by the server for its own port, so it is
+  // evidence the port is ours even when the scan could not name a PID.
+  // OpenChamber 2.9 no longer writes that file; the desktop's own port in
+  // settings is the same evidence.
   const instance = await readRecord(path.join(dataDir, 'run', `openchamber-${port}.json`));
-  if (!parentPorts.has(port) && Object.keys(instance).length === 0) return {};
+  const settings = await readRecord(path.join(dataDir, 'settings.json'));
+  const desktopPort = Number(settings.desktopLocalPort);
+  if (!parentPorts.has(port) && Object.keys(instance).length === 0 && desktopPort !== port) return {};
 
   let password = process.env.OPENCHAMBER_LIVE_TPS_UI_PASSWORD?.trim() ?? '';
   if (!password) {
     const value = instance.uiPassword;
+    if (typeof value === 'string') password = value;
+  }
+  if (!password) {
+    // OpenChamber 2.9 keeps the desktop's UI password in `desktopUiPassword`.
+    // The same loopback-only login path still applies.
+    const value = settings.desktopUiPassword;
     if (typeof value === 'string') password = value;
   }
   if (!password) return {};

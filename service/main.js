@@ -806,11 +806,18 @@ var passwordAuthHeaders = async (origin, dataDir, parentPorts, signal) => {
   if (!Number.isInteger(port) || port <= 0)
     return {};
   const instance = await readRecord(path.join(dataDir, "run", `openchamber-${port}.json`));
-  if (!parentPorts.has(port) && Object.keys(instance).length === 0)
+  const settings = await readRecord(path.join(dataDir, "settings.json"));
+  const desktopPort = Number(settings.desktopLocalPort);
+  if (!parentPorts.has(port) && Object.keys(instance).length === 0 && desktopPort !== port)
     return {};
   let password = process.env.OPENCHAMBER_LIVE_TPS_UI_PASSWORD?.trim() ?? "";
   if (!password) {
     const value = instance.uiPassword;
+    if (typeof value === "string")
+      password = value;
+  }
+  if (!password) {
+    const value = settings.desktopUiPassword;
     if (typeof value === "string")
       password = value;
   }
