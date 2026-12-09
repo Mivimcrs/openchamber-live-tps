@@ -31,6 +31,12 @@ const readRecord = async (file: string): Promise<Record<string, unknown>> => {
  * matters on Windows, where `netstat` can leave a socket's PID unnamed and the
  * port set comes back empty. `OPENCHAMBER_LIVE_TPS_UI_PASSWORD` supplies the
  * password explicitly when the host's data directory is not visible.
+ *
+ * Desktop 2.9.x no longer writes that instance file for the server it launches
+ * itself, while `settings.json` still names the same port (`desktopLocalPort`)
+ * and carries the same UI password (`desktopUiPassword`). That pair is the
+ * second piece of evidence and the second place to read the password, so a
+ * desktop-locked service keeps its credential across a restart.
  */
 export const passwordAuthHeaders = async (
   origin: string,
@@ -51,12 +57,21 @@ export const passwordAuthHeaders = async (
   // The instance file is written by the server for its own port, so it is
   // evidence the port is ours even when the scan could not name a PID.
   const instance = await readRecord(path.join(dataDir, 'run', `openchamber-${port}.json`));
-  if (!parentPorts.has(port) && Object.keys(instance).length === 0) return {};
+  // A desktop server launched by the app itself writes no instance file in
+  // 2.9.x; its settings still name the port and the password.
+  const settings = await readRecord(path.join(dataDir, 'settings.json'));
+  const desktopPort = Number(settings.desktopLocalPort);
+  const desktopOwnsPort = Number.isInteger(desktopPort) && desktopPort === port;
+  if (!parentPorts.has(port) && !desktopOwnsPort && Object.keys(instance).length === 0) return {};
 
   let password = process.env.OPENCHAMBER_LIVE_TPS_UI_PASSWORD?.trim() ?? '';
   if (!password) {
     const value = instance.uiPassword;
     if (typeof value === 'string') password = value;
+  }
+  if (!password) {
+    const value = settings.desktopUiPassword;
+    if (typeof value === 'string') password = value.trim();
   }
   if (!password) return {};
 

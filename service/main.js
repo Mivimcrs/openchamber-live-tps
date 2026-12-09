@@ -806,13 +806,21 @@ var passwordAuthHeaders = async (origin, dataDir, parentPorts, signal) => {
   if (!Number.isInteger(port) || port <= 0)
     return {};
   const instance = await readRecord(path.join(dataDir, "run", `openchamber-${port}.json`));
-  if (!parentPorts.has(port) && Object.keys(instance).length === 0)
+  const settings = await readRecord(path.join(dataDir, "settings.json"));
+  const desktopPort = Number(settings.desktopLocalPort);
+  const desktopOwnsPort = Number.isInteger(desktopPort) && desktopPort === port;
+  if (!parentPorts.has(port) && !desktopOwnsPort && Object.keys(instance).length === 0)
     return {};
   let password = process.env.OPENCHAMBER_LIVE_TPS_UI_PASSWORD?.trim() ?? "";
   if (!password) {
     const value = instance.uiPassword;
     if (typeof value === "string")
       password = value;
+  }
+  if (!password) {
+    const value = settings.desktopUiPassword;
+    if (typeof value === "string")
+      password = value.trim();
   }
   if (!password)
     return {};
@@ -852,9 +860,15 @@ var readClientToken = () => {
   } catch {}
   return "";
 };
+var uiSessionCookie = "";
 var serverHeaders = () => {
+  const headers = {};
   const token = readClientToken();
-  return token ? { Authorization: `Bearer ${token}` } : {};
+  if (token)
+    headers.Authorization = `Bearer ${token}`;
+  if (uiSessionCookie)
+    headers.Cookie = uiSessionCookie;
+  return headers;
 };
 var desktopOrigin = () => {
   try {
@@ -880,6 +894,7 @@ var SAMPLE_LIMIT = 20000;
 var RETRY_BASE_MS = 1000;
 var RETRY_MAX_MS = 15000;
 var PROBE_TIMEOUT_MS = 2000;
+var HANDSHAKE_TIMEOUT_MS = 8000;
 var DISCOVERY_INTERVAL_MS = 5000;
 var CALIBRATION_WEIGHT = 0.3;
 var MIN_CALIBRATION_FACTOR = 0.25;
@@ -2449,6 +2464,19 @@ var scheduleReconnect = (message, kind) => {
     beginStream();
   }, delay);
 };
+var fetchEventStream = async (url, headers, signal) => {
+  const handshake = new AbortController;
+  const timer = setTimeout(() => handshake.abort(), HANDSHAKE_TIMEOUT_MS);
+  try {
+    return await fetch(url, {
+      headers,
+      signal: AbortSignal.any([signal, handshake.signal]),
+      redirect: "manual"
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+};
 var startStream = async (tried = new Set) => {
   const current = watch;
   if (retryTimer) {
@@ -2473,11 +2501,7 @@ var startStream = async (tried = new Set) => {
   for (const origin of candidates) {
     let response;
     try {
-      response = await fetch(new URL("/api/global/event", origin), {
-        headers: { Accept: "text/event-stream", ...serverHeaders() },
-        signal: local.signal,
-        redirect: "manual"
-      });
+      response = await fetchEventStream(new URL("/api/global/event", origin), { Accept: "text/event-stream", ...serverHeaders() }, local.signal);
       if (response.status === 401 || response.status === 403) {
         await response.body?.cancel();
         const endpoints = await parentListenEndpoints();
@@ -2487,11 +2511,9 @@ var startStream = async (tried = new Set) => {
         if (local.signal.aborted)
           return;
         if (Object.keys(headers).length > 0) {
-          response = await fetch(new URL("/api/global/event", origin), {
-            headers: { Accept: "text/event-stream", ...headers },
-            signal: local.signal,
-            redirect: "manual"
-          });
+          if (headers.Cookie)
+            uiSessionCookie = headers.Cookie;
+          response = await fetchEventStream(new URL("/api/global/event", origin), { Accept: "text/event-stream", ...headers }, local.signal);
         }
       }
     } catch (error) {
