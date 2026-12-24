@@ -71,10 +71,23 @@ const readClientToken = (): string => {
   return '';
 };
 
+/**
+ * The desktop UI session cookie, when a 401 fallback bought one. It outlives
+ * the call that fetched it: the event stream and the day ledger both dial the
+ * same server, and a token that expired is not retried on every request.
+ */
+let uiSessionCookie = '';
+
 /** Headers for a dial to the OpenChamber server: the local client token when there is one. */
 const serverHeaders = (): Record<string, string> => {
+  const headers: Record<string, string> = {};
   const token = readClientToken();
-  return token ? { Authorization: `Bearer ${token}` } : {};
+  if (token) headers.Authorization = `Bearer ${token}`;
+  // A UI session cookie obtained after a 401 is the credential that works when
+  // the stored client token has expired. Both are sent: the server ignores a
+  // stale bearer once a valid cookie is present.
+  if (uiSessionCookie) headers.Cookie = uiSessionCookie;
+  return headers;
 };
 
 /**
@@ -127,6 +140,11 @@ const RETRY_BASE_MS = 1_000;
 const RETRY_MAX_MS = 15_000;
 /** A candidate origin that accepts the connection but never answers is written off here. */
 const PROBE_TIMEOUT_MS = 2_000;
+/**
+ * A stream dial that connects but never sends headers is written off here.
+ * Only the handshake is bounded; once the response arrives the reader owns it.
+ */
+const HANDSHAKE_TIMEOUT_MS = 8_000;
 /** Origin discovery is a handful of dials against the parent process; keep it off the hot retry path. */
 const DISCOVERY_INTERVAL_MS = 5_000;
 
@@ -2349,6 +2367,30 @@ const scheduleReconnect = (message: string, kind: ErrorKind): void => {
   }, delay);
 };
 
+/**
+ * Dial the event stream with a bounded handshake. A listener that accepts the
+ * socket but never answers must not hold `connection` at `connecting` forever;
+ * the timer is cleared as soon as headers arrive, so the stream itself stays
+ * open for as long as the caller reads it.
+ */
+const fetchEventStream = async (
+  url: URL,
+  headers: Record<string, string>,
+  signal: AbortSignal,
+): Promise<Response> => {
+  const handshake = new AbortController();
+  const timer = setTimeout(() => handshake.abort(), HANDSHAKE_TIMEOUT_MS);
+  try {
+    return await fetch(url, {
+      headers,
+      signal: AbortSignal.any([signal, handshake.signal]),
+      redirect: 'manual',
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
 const startStream = async (tried: ReadonlySet<string> = new Set()): Promise<void> => {
   // A background service (`sessionEvents`) has no page watch. The stream still
   // starts: the server's own address is discovered below, and the events
@@ -2385,11 +2427,11 @@ const startStream = async (tried: ReadonlySet<string> = new Set()): Promise<void
       // The global stream is not directory scoped. `/api/event` silently carries
       // only the server's default directory, which is why an open project would
       // never see its own session events there.
-      response = await fetch(new URL('/api/global/event', origin), {
-        headers: { Accept: 'text/event-stream', ...serverHeaders() },
-        signal: local.signal,
-        redirect: 'manual',
-      });
+      response = await fetchEventStream(
+        new URL('/api/global/event', origin),
+        { Accept: 'text/event-stream', ...serverHeaders() },
+        local.signal,
+      );
       // A desktop-local token is tried first above. A headless host has no such
       // token, so its instance password is the only credential available.
       if (response.status === 401 || response.status === 403) {
@@ -2404,11 +2446,12 @@ const startStream = async (tried: ReadonlySet<string> = new Set()): Promise<void
         );
         if (local.signal.aborted) return;
         if (Object.keys(headers).length > 0) {
-          response = await fetch(new URL('/api/global/event', origin), {
-            headers: { Accept: 'text/event-stream', ...headers },
-            signal: local.signal,
-            redirect: 'manual',
-          });
+          if (headers.Cookie) uiSessionCookie = headers.Cookie;
+          response = await fetchEventStream(
+            new URL('/api/global/event', origin),
+            { Accept: 'text/event-stream', ...headers },
+            local.signal,
+          );
         }
       }
     } catch (error) {
